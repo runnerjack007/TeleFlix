@@ -14,6 +14,7 @@ from app.config import Settings
 from app.routers import auth, chats, health, hls, hub, stream
 from app.services.bot_search import BotSearchService
 from app.services.cache import MediaMetadataCache, ThumbnailCache
+from app.services.crypto_accel import PURE_PYTHON, install_openssl_ige
 from app.services.hls_manager import HlsManager
 from app.services.hub_store import HubStore
 from app.services.hub_sync import HubSyncService
@@ -21,6 +22,9 @@ from app.services.media_library import MediaLibraryService, MediaNotFoundError
 from app.services.preview_extractor import PreviewExtractor
 from app.services.streamer import TelegramVideoStreamer
 from app.services.telegram_client import TelegramAuthError, TelegramSessionManager
+
+logger = logging.getLogger(__name__)
+
 
 def _resolve_static_dir() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
@@ -41,6 +45,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         level=logging.DEBUG if cfg.debug else logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
+
+    crypto_backend = install_openssl_ige(enabled=cfg.use_openssl_ige)
+    if crypto_backend == PURE_PYTHON:
+        hint = (
+            "see USE_OPENSSL_IGE in .env.example"
+            if sys.platform == "win32"
+            else 'install cryptg: pip install -e ".[fast]"'
+        )
+        logger.warning("Telegram decryption is running in pure Python, which limits streaming speed (%s).", hint)
+    else:
+        logger.info("Telegram decryption backend: %s", crypto_backend)
 
     session_manager = TelegramSessionManager(cfg)
     metadata_cache = MediaMetadataCache(
@@ -90,6 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.state.settings = cfg
+    app.state.crypto_backend = crypto_backend
     app.state.session_manager = session_manager
     app.state.metadata_cache = metadata_cache
     app.state.thumbnail_cache = thumbnail_cache

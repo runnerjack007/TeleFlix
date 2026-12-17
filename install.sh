@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${TELEFLIX_REPO_URL:-https://github.com/runnerjack007/TeleFlix.git}"
+REPO_URL="${TELEFLIX_REPO_URL:-https://github.com/iHacker777/TeleFlix.git}"
 DEFAULT_INSTALL_DIR="${TELEFLIX_DIR:-$HOME/TeleFlix}"
 
 echo "========================================"

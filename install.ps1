@@ -1,6 +1,15 @@
+# TeleFlix installer for Windows. Run it with:
+#   irm https://raw.githubusercontent.com/iHacker777/TeleFlix/main/install.ps1 | iex
+# or as .\install.ps1 inside a TeleFlix folder, which is also how you update.
+#
+# Optional environment variables:
+#   TELEFLIX_REPO_URL      Git repository to clone
+#   TELEFLIX_DIR           Folder to install into (default: %USERPROFILE%\TeleFlix)
+#   TELEFLIX_NO_SHORTCUTS  Set to 1 to skip the Start menu and desktop shortcuts
+#   TELEFLIX_NO_LAUNCH     Set to 1 to skip opening TeleFlix when setup finishes
 $ErrorActionPreference = "Stop"
 
-$RepoUrl = if ($env:TELEFLIX_REPO_URL) { $env:TELEFLIX_REPO_URL } else { "https://github.com/runnerjack007/TeleFlix.git" }
+$RepoUrl = if ($env:TELEFLIX_REPO_URL) { $env:TELEFLIX_REPO_URL } else { "https://github.com/iHacker777/TeleFlix.git" }
 $DefaultDir = if ($env:TELEFLIX_DIR) { $env:TELEFLIX_DIR } else { Join-Path $HOME "TeleFlix" }
 
 Write-Host "========================================" -ForegroundColor Red
@@ -88,6 +97,26 @@ Ensure-WingetPackage "Gyan.FFmpeg" "ffmpeg" "FFmpeg"
 
 # 4. Create venv, install TeleFlix, and prepare .env
 Write-Host "[3/5] Setting up virtual environment and installing packages..."
+
+function Get-SmartAppControlState {
+    # 0 = Off, 1 = On, 2 = Evaluation (Windows may turn it On later); $null if unknown
+    try {
+        $policy = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name "VerifiedAndReputablePolicyState" -ErrorAction Stop
+        return [int]$policy.VerifiedAndReputablePolicyState
+    } catch {
+        return $null
+    }
+}
+
+$SacState = Get-SmartAppControlState
+$SacActive = ($SacState -eq 1 -or $SacState -eq 2)
+if ($SacActive) {
+    # pip runs "rustc --version" whenever Rust is on PATH, and Smart App Control blocks the
+    # unsigned Rust compiler with a "Part of this app has been blocked" notice. TeleFlix's
+    # packages don't need Rust, so hide it from this script's PATH.
+    $env:Path = (($env:Path -split ';') | Where-Object { $_ -and ($_ -notmatch '\\\.cargo\\bin\\?$') }) -join ';'
+}
+
 $VenvDir = Join-Path $ProjectDir ".venv"
 $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 if (-not (Test-Path $VenvPython)) {
@@ -102,12 +131,19 @@ if (-not (Test-Path $VenvPython)) {
 & $VenvPython -m pip install -e $ProjectDir
 if ($LASTEXITCODE -ne 0) { throw "Failed to install TeleFlix Python dependencies." }
 
-# Best-effort C-accelerated Telegram decryption (uses prebuilt wheel when available)
-$PrevErrPref = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-& $VenvPython -m pip install --only-binary :all: cryptg 2>$null | Out-Null
-$ErrorActionPreference = $PrevErrPref
-$global:LASTEXITCODE = 0
+# Best-effort C-accelerated Telegram decryption (uses prebuilt wheel when available).
+# Windows Smart App Control blocks cryptg's unsigned binary and shows a "Part of this
+# app has been blocked" notice every time TeleFlix starts, so skip it there. TeleFlix
+# then decrypts with the OpenSSL bundled with Python (app/services/crypto_accel.py).
+if ($SacActive) {
+    Write-Host "Smart App Control is active: skipping cryptg (Windows would block it). TeleFlix will use Python's built-in OpenSSL instead." -ForegroundColor Yellow
+} else {
+    $PrevErrPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $VenvPython -m pip install --only-binary :all: cryptg 2>$null | Out-Null
+    $ErrorActionPreference = $PrevErrPref
+    $global:LASTEXITCODE = 0
+}
 
 $EnvFile = Join-Path $ProjectDir ".env"
 $EnvExample = Join-Path $ProjectDir ".env.example"
@@ -118,15 +154,42 @@ if ((-not (Test-Path $EnvFile)) -and (Test-Path $EnvExample)) {
     Write-Host "[4/5] .env ready."
 }
 
-# 5. Start server and open browser
-Write-Host "[5/5] Starting TeleFlix at http://127.0.0.1:8000..."
+# 5. Add TeleFlix to the Start menu and desktop, then open it.
+# The shortcuts run windows\launcher.py with the venv's pythonw.exe. Python's own launchers
+# are signed by the Python Software Foundation, so Smart App Control allows them; it blocks
+# the unsigned .venv\Scripts\uvicorn.exe that pip creates.
 $DataDir = Join-Path $ProjectDir "data"
 if (-not (Test-Path $DataDir)) { New-Item -ItemType Directory -Path $DataDir | Out-Null }
-$UvicornExe = Join-Path $VenvDir "Scripts\uvicorn.exe"
-Start-Process -FilePath $UvicornExe -ArgumentList "app.main:app", "--host", "0.0.0.0", "--port", "8000" -WorkingDirectory $ProjectDir -WindowStyle Minimized
-Start-Sleep -Seconds 2
-Start-Process "http://127.0.0.1:8000"
+
+function New-TeleFlixShortcut($Path, $ProjectDir) {
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcut = $shell.CreateShortcut($Path)
+    $shortcut.TargetPath = Join-Path $ProjectDir ".venv\Scripts\pythonw.exe"
+    $shortcut.Arguments = '"' + (Join-Path $ProjectDir "windows\launcher.py") + '"'
+    $shortcut.WorkingDirectory = $ProjectDir
+    $shortcut.IconLocation = (Join-Path $ProjectDir "windows\teleflix.ico") + ",0"
+    $shortcut.Description = "Start TeleFlix"
+    $shortcut.Save()
+}
+
+if ($env:TELEFLIX_NO_SHORTCUTS -eq "1") {
+    Write-Host "[5/5] Skipping shortcuts (TELEFLIX_NO_SHORTCUTS=1)."
+} else {
+    New-TeleFlixShortcut (Join-Path ([Environment]::GetFolderPath("Programs")) "TeleFlix.lnk") $ProjectDir
+    try {
+        New-TeleFlixShortcut (Join-Path ([Environment]::GetFolderPath("Desktop")) "TeleFlix.lnk") $ProjectDir
+        Write-Host "[5/5] Added TeleFlix to the Start menu and desktop."
+    } catch {
+        Write-Host "[5/5] Added TeleFlix to the Start menu (couldn't add a desktop shortcut: $($_.Exception.Message))."
+    }
+}
 
 Write-Host ""
-Write-Host "TeleFlix is running at http://127.0.0.1:8000" -ForegroundColor Green
-Write-Host "Next time, double-click 'Start TeleFlix.bat' in $ProjectDir"
+if ($env:TELEFLIX_NO_LAUNCH -eq "1") {
+    Write-Host "TeleFlix is installed. Open it from the Start menu, or double-click 'Start TeleFlix.bat' in $ProjectDir." -ForegroundColor Green
+} else {
+    Start-Process -FilePath (Join-Path $VenvDir "Scripts\pythonw.exe") -ArgumentList ('"' + (Join-Path $ProjectDir "windows\launcher.py") + '"') -WorkingDirectory $ProjectDir
+    Write-Host "TeleFlix is starting and will open in its own window." -ForegroundColor Green
+    Write-Host "Next time, open TeleFlix from the Start menu or the desktop shortcut."
+}
+Write-Host "TeleFlix runs in a minimized 'TeleFlix server' window. Close that window to stop TeleFlix."

@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     default_page_size: int = 24
     max_page_size: int = 100
 
+    # Telegram decryption: when cryptg isn't available, use the OpenSSL bundled with Python (Windows)
+    use_openssl_ige: bool = True
+
     # Optional stream token for protecting stream URLs when exposed beyond localhost
     stream_token: str | None = Field(default=None, alias="STREAM_TOKEN")
 
