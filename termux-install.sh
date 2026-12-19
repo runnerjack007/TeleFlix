@@ -118,7 +118,7 @@ fi
 log_ok "FFmpeg verified:  $(ffmpeg -version 2>/dev/null | head -n 1)"
 log_ok "FFprobe verified: $(ffprobe -version 2>/dev/null | head -n 1)"
 
-# Prebuilt Termux python-cryptography avoids Rust/OpenSSL compilation inside pip on ARM64
+# Prebuilt Termux packages (and native Rust/maturin fallback) avoid rustup/build failures on ARM64
 USE_SYSTEM_SITE_PACKAGES=0
 if ! "${PYTHON_BIN}" -c "import cryptography" >/dev/null 2>&1; then
   if pkg show python-cryptography >/dev/null 2>&1; then
@@ -126,11 +126,54 @@ if ! "${PYTHON_BIN}" -c "import cryptography" >/dev/null 2>&1; then
     if pkg install -y python-cryptography; then
       USE_SYSTEM_SITE_PACKAGES=1
     else
-      log_warn "pkg python-cryptography install failed; pip will attempt wheel/source install."
+      log_warn "pkg python-cryptography install failed; pip will attempt source/wheel install."
     fi
   fi
 else
   USE_SYSTEM_SITE_PACKAGES=1
+fi
+
+# Try prebuilt python-pydantic-core / python-pydantic from Termux User Repository (tur-repo)
+has_prebuilt_pydantic() {
+  "${PYTHON_BIN}" -c "
+import pydantic, pydantic_core
+ver = tuple(int(x) for x in pydantic.__version__.split('.')[:2])
+raise SystemExit(0 if ver >= (2, 9) else 1)
+" >/dev/null 2>&1
+}
+
+if ! has_prebuilt_pydantic; then
+  if ! is_pkg_installed "tur-repo" && pkg show tur-repo >/dev/null 2>&1; then
+    log_info "Enabling tur-repo for prebuilt Python packages (pydantic / pydantic-core)..."
+    pkg install -y tur-repo && pkg update -y || true
+  fi
+  if pkg show python-pydantic-core >/dev/null 2>&1; then
+    log_info "Installing prebuilt Termux python-pydantic-core and python-pydantic..."
+    pkg install -y python-pydantic-core python-pydantic || true
+  fi
+fi
+
+if has_prebuilt_pydantic; then
+  USE_SYSTEM_SITE_PACKAGES=1
+  log_ok "Prebuilt pydantic (>=2.9) and pydantic-core available in system Python."
+else
+  log_info "Installing native Termux Rust & build tools (needed to compile pydantic-core cleanly)..."
+  pkg install -y rust clang binutils libffi openssl pkg-config || true
+  if pkg show maturin >/dev/null 2>&1; then
+    pkg install -y maturin || true
+  fi
+fi
+
+# Ensure PyO3 / maturin / Cargo use Termux's native Android target instead of invoking rustup
+if command -v rustc >/dev/null 2>&1; then
+  RUST_HOST_TARGET="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2; exit}' || true)"
+  if [[ -n "${RUST_HOST_TARGET}" ]]; then
+    export CARGO_BUILD_TARGET="${CARGO_BUILD_TARGET:-${RUST_HOST_TARGET}}"
+  fi
+fi
+if [[ -z "${ANDROID_API_LEVEL:-}" ]] && command -v getprop >/dev/null 2>&1; then
+  ANDROID_API_LEVEL="$(getprop ro.build.version.sdk 2>/dev/null | tr -dc '0-9' || true)"
+  export ANDROID_API_LEVEL="${ANDROID_API_LEVEL:-24}"
 fi
 
 # 6. Create / verify Python virtual environment and install requirements
@@ -140,10 +183,12 @@ if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
   if [[ "${USE_SYSTEM_SITE_PACKAGES}" -eq 1 ]]; then
     "${PYTHON_BIN}" -m venv --system-site-packages "${VENV_DIR}"
   else
-    "${VENV_DIR}" >/dev/null 2>&1 || true
     "${PYTHON_BIN}" -m venv "${VENV_DIR}"
   fi
 else
+  if [[ "${USE_SYSTEM_SITE_PACKAGES}" -eq 1 && -f "${VENV_DIR}/pyvenv.cfg" ]]; then
+    sed -i 's/^include-system-site-packages = false/include-system-site-packages = true/' "${VENV_DIR}/pyvenv.cfg" 2>/dev/null || true
+  fi
   log_ok "Using existing virtual environment: ${VENV_DIR}"
 fi
 
@@ -163,14 +208,17 @@ else
   log_info "Installing Python dependencies from requirements.txt..."
   "${VENV_PY}" -m pip install --upgrade pip >/dev/null 2>&1 || true
 
-  if ! "${VENV_PIP}" install -r "${PROJECT_DIR}/requirements.txt"; then
+  # If pydantic-core wasn't prebuilt and maturin is installed via pkg, let pip use it with --no-build-isolation when needed
+  PIP_OK=0
+  if "${VENV_PIP}" install -r "${PROJECT_DIR}/requirements.txt"; then
+    PIP_OK=1
+  elif "${VENV_PY}" -c "import maturin" >/dev/null 2>&1 && "${VENV_PIP}" install --no-build-isolation -r "${PROJECT_DIR}/requirements.txt"; then
+    PIP_OK=1
+  fi
+
+  if [[ "${PIP_OK}" -ne 1 ]]; then
     log_warn "Full requirements.txt install failed (often caused by uvloop/watchfiles in uvicorn[standard] on Android)."
     log_info "Retrying with pure-Python uvicorn and core dependencies..."
-
-    # Ensure build tools only if cryptography isn't already importable
-    if ! "${VENV_PY}" -c "import cryptography" >/dev/null 2>&1; then
-      pkg install -y clang libffi openssl pkg-config rust binutils || true
-    fi
 
     # Install each requirement, substituting uvicorn[standard] -> uvicorn if needed
     while IFS= read -r req_line || [[ -n "${req_line}" ]]; do
@@ -180,7 +228,13 @@ else
       if [[ "${req_trimmed}" == uvicorn\[standard\]* ]]; then
         req_trimmed="${req_trimmed/uvicorn\[standard\]/uvicorn}"
       fi
-      "${VENV_PIP}" install "${req_trimmed}"
+      if ! "${VENV_PIP}" install "${req_trimmed}"; then
+        if "${VENV_PY}" -c "import maturin" >/dev/null 2>&1; then
+          "${VENV_PIP}" install --no-build-isolation "${req_trimmed}"
+        else
+          exit 1
+        fi
+      fi
     done < "${PROJECT_DIR}/requirements.txt"
   fi
 
