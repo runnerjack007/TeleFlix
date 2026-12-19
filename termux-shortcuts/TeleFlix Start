@@ -1,0 +1,45 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+
+export PATH="/data/data/com.termux/files/usr/bin:${PATH:-}"
+
+resolve_project_dir() {
+  local cfg_file="${HOME}/.config/teleflix/project_dir"
+  if [[ -f "${cfg_file}" ]]; then
+    local saved
+    saved="$(tr -d '\r\n' < "${cfg_file}" 2>/dev/null || true)"
+    if [[ -n "${saved}" && -f "${saved}/termux-start.sh" ]]; then
+      printf '%s\n' "${saved}"
+      return 0
+    fi
+  fi
+  for cand in "${HOME}/TeleFlix" "${HOME}/tel_proj"; do
+    if [[ -f "${cand}/termux-start.sh" ]]; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! PROJECT_DIR="$(resolve_project_dir)"; then
+  echo "[ERROR] Could not locate TeleFlix directory."
+  echo "Run ./termux-install.sh inside your TeleFlix folder first."
+  read -r -p "Press Enter to close..." _ || true
+  exit 1
+fi
+
+cd "${PROJECT_DIR}"
+"${PROJECT_DIR}/termux-start.sh" || {
+  echo ""
+  read -r -p "Startup failed. Press Enter to close..." _ || true
+  exit 1
+}
+
+if command -v termux-toast >/dev/null 2>&1; then
+  termux-toast "TeleFlix server started" || true
+fi
+
+echo ""
+echo "TeleFlix stays running in the background after closing this window."
+read -r -p "Press Enter to close..." _ || true

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -37,12 +38,21 @@ def _find_media_binary(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
-    for candidate in (
-        f"/opt/homebrew/bin/{name}",
-        f"/opt/homebrew/opt/ffmpeg/bin/{name}",
-        f"/usr/local/bin/{name}",
-        f"/usr/bin/{name}",
-    ):
+
+    candidates: list[str] = []
+    prefix = os.environ.get("PREFIX")
+    if prefix:
+        candidates.append(str(Path(prefix) / "bin" / name))
+    candidates.extend(
+        [
+            f"/data/data/com.termux/files/usr/bin/{name}",
+            f"/opt/homebrew/bin/{name}",
+            f"/opt/homebrew/opt/ffmpeg/bin/{name}",
+            f"/usr/local/bin/{name}",
+            f"/usr/bin/{name}",
+        ]
+    )
+    for candidate in candidates:
         if Path(candidate).exists():
             return candidate
     return None
