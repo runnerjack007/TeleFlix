@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,31 @@ from app.models import ChatType
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _hash_pin(pin: str) -> str:
+    clean = pin.strip()
+    if not clean.isdigit() or not (4 <= len(clean) <= 8):
+        raise ValueError("PIN must be 4 to 8 digits.")
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt, 120_000)
+    return f"{salt.hex()}${digest.hex()}"
+
+
+def _verify_pin(pin: str | None, stored_hash: str | None) -> bool:
+    if not stored_hash:
+        return True
+    if not pin:
+        return False
+    clean = pin.strip()
+    try:
+        salt_hex, digest_hex = stored_hash.split("$", 1)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", clean.encode("utf-8"), salt, 120_000)
+    return secrets.compare_digest(actual, expected)
 
 
 class HubStore:
@@ -90,6 +117,39 @@ class HubStore:
 
                 CREATE INDEX IF NOT EXISTS idx_hub_media_upload ON hub_media(upload_date DESC);
                 CREATE INDEX IF NOT EXISTS idx_hub_media_watched ON hub_media(last_watched_at DESC);
+
+                CREATE TABLE IF NOT EXISTS hub_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    avatar_color TEXT NOT NULL DEFAULT '#e50914',
+                    pin_hash TEXT,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS profile_media_state (
+                    profile_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    watch_position_seconds REAL NOT NULL DEFAULT 0,
+                    watch_duration_seconds REAL,
+                    last_watched_at TEXT,
+                    in_watchlist INTEGER NOT NULL DEFAULT 0,
+                    selected_audio_idx INTEGER NOT NULL DEFAULT 0,
+                    selected_subtitle_idx INTEGER,
+                    PRIMARY KEY (profile_id, chat_id, message_id),
+                    FOREIGN KEY (profile_id) REFERENCES hub_profiles(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_profile_media_watched
+                    ON profile_media_state(profile_id, last_watched_at DESC);
+
+                CREATE TABLE IF NOT EXISTS profile_sessions (
+                    token TEXT PRIMARY KEY,
+                    profile_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (profile_id) REFERENCES hub_profiles(id) ON DELETE CASCADE
+                );
                 """
             )
             # Safe schema migration for existing hub.db databases
@@ -113,6 +173,50 @@ class HubStore:
             for col_name, col_def in migrations.items():
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE hub_media ADD COLUMN {col_name} {col_def}")
+
+            # Ensure default Admin profile exists and migrate legacy single-user state once
+            profile_count = conn.execute("SELECT COUNT(*) FROM hub_profiles").fetchone()[0]
+            if profile_count == 0:
+                conn.execute(
+                    """
+                    INSERT INTO hub_profiles(id, name, avatar_color, pin_hash, is_admin, created_at)
+                    VALUES (1, 'Admin', '#e50914', NULL, 1, ?)
+                    """,
+                    (_utc_now_iso(),),
+                )
+
+            migrated_row = conn.execute(
+                "SELECT value FROM hub_config WHERE key = 'profiles_migrated_v1'"
+            ).fetchone()
+            if not migrated_row:
+                admin_row = conn.execute(
+                    "SELECT id FROM hub_profiles WHERE is_admin = 1 ORDER BY id ASC LIMIT 1"
+                ).fetchone()
+                admin_id = int(admin_row["id"]) if admin_row else 1
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO profile_media_state(
+                        profile_id, chat_id, message_id,
+                        watch_position_seconds, watch_duration_seconds, last_watched_at,
+                        in_watchlist, selected_audio_idx, selected_subtitle_idx
+                    )
+                    SELECT ?, chat_id, message_id,
+                           watch_position_seconds, watch_duration_seconds, last_watched_at,
+                           in_watchlist, selected_audio_idx, selected_subtitle_idx
+                    FROM hub_media
+                    WHERE watch_position_seconds > 0
+                       OR in_watchlist = 1
+                       OR selected_audio_idx != 0
+                       OR selected_subtitle_idx IS NOT NULL
+                    """,
+                    (admin_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO hub_config(key, value) VALUES('profiles_migrated_v1', '1')
+                    ON CONFLICT(key) DO UPDATE SET value = '1'
+                    """
+                )
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -182,6 +286,7 @@ class HubStore:
 
             if removed_ids:
                 placeholders = ",".join("?" for _ in removed_ids)
+                conn.execute(f"DELETE FROM profile_media_state WHERE chat_id IN ({placeholders})", removed_ids)
                 conn.execute(f"DELETE FROM hub_media WHERE chat_id IN ({placeholders})", removed_ids)
                 conn.execute(f"DELETE FROM hub_sources WHERE chat_id IN ({placeholders})", removed_ids)
 
@@ -348,11 +453,23 @@ class HubStore:
         with self._connect() as conn:
             conn.execute("UPDATE hub_media SET tmdb_checked = 0 WHERE tmdb_id IS NULL")
 
-    def get_media_item(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+    def get_media_item(self, chat_id: int, message_id: int, *, profile_id: int = 1) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM hub_media WHERE chat_id = ? AND message_id = ?",
-                (chat_id, message_id),
+                """
+                SELECT m.*,
+                       COALESCE(pms.watch_position_seconds, 0) AS pms_watch_position_seconds,
+                       pms.watch_duration_seconds AS pms_watch_duration_seconds,
+                       pms.last_watched_at AS pms_last_watched_at,
+                       COALESCE(pms.in_watchlist, 0) AS pms_in_watchlist,
+                       COALESCE(pms.selected_audio_idx, 0) AS pms_selected_audio_idx,
+                       pms.selected_subtitle_idx AS pms_selected_subtitle_idx
+                FROM hub_media m
+                LEFT JOIN profile_media_state pms
+                    ON pms.chat_id = m.chat_id AND pms.message_id = m.message_id AND pms.profile_id = ?
+                WHERE m.chat_id = ? AND m.message_id = ?
+                """,
+                (profile_id, chat_id, message_id),
             ).fetchone()
             if not row:
                 return None
@@ -361,12 +478,20 @@ class HubStore:
     @staticmethod
     def _hydrate_row(r: sqlite3.Row) -> dict[str, Any]:
         d = dict(r)
+        if "pms_watch_position_seconds" in d:
+            d["watch_position_seconds"] = float(d.pop("pms_watch_position_seconds") or 0.0)
+            d["watch_duration_seconds"] = d.pop("pms_watch_duration_seconds")
+            d["last_watched_at"] = d.pop("pms_last_watched_at")
+            d["in_watchlist"] = bool(d.pop("pms_in_watchlist"))
+            d["selected_audio_idx"] = int(d.pop("pms_selected_audio_idx") or 0)
+            d["selected_subtitle_idx"] = d.pop("pms_selected_subtitle_idx")
+        else:
+            d["in_watchlist"] = bool(d["in_watchlist"])
         d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
         d["tmdb_genres"] = json.loads(d.pop("tmdb_genres_json", "[]") or "[]")
         d["has_thumbnail"] = bool(d["has_thumbnail"])
         d["is_document"] = bool(d["is_document"])
         d["browser_playable"] = bool(d["browser_playable"])
-        d["in_watchlist"] = bool(d["in_watchlist"])
         d["tmdb_checked"] = bool(d.get("tmdb_checked", 0))
         return d
 
@@ -377,10 +502,18 @@ class HubStore:
             placeholders = ",".join("?" for _ in message_ids)
             if chat_id is not None:
                 conn.execute(
+                    f"DELETE FROM profile_media_state WHERE chat_id = ? AND message_id IN ({placeholders})",
+                    [chat_id, *message_ids],
+                )
+                conn.execute(
                     f"DELETE FROM hub_media WHERE chat_id = ? AND message_id IN ({placeholders})",
                     [chat_id, *message_ids],
                 )
             else:
+                conn.execute(
+                    f"DELETE FROM profile_media_state WHERE message_id IN ({placeholders})",
+                    message_ids,
+                )
                 conn.execute(
                     f"DELETE FROM hub_media WHERE message_id IN ({placeholders})",
                     message_ids,
@@ -389,31 +522,45 @@ class HubStore:
     def list_media(
         self,
         *,
+        profile_id: int = 1,
         chat_id: int | None = None,
         search: str | None = None,
         quality: str | None = None,
         watchlist_only: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
-        params: list[Any] = []
+        params: list[Any] = [profile_id]
 
         if chat_id is not None:
-            clauses.append("chat_id = ?")
+            clauses.append("m.chat_id = ?")
             params.append(chat_id)
         if quality:
-            clauses.append("LOWER(quality) = ?")
+            clauses.append("LOWER(m.quality) = ?")
             params.append(quality.strip().lower())
         if watchlist_only:
-            clauses.append("in_watchlist = 1")
+            clauses.append("COALESCE(pms.in_watchlist, 0) = 1")
         if search and search.strip():
             like = f"%{search.strip().lower()}%"
             clauses.append(
-                "(LOWER(clean_title) LIKE ? OR LOWER(file_name) LIKE ? OR LOWER(COALESCE(caption, '')) LIKE ? OR LOWER(tags_json) LIKE ?)"
+                "(LOWER(m.clean_title) LIKE ? OR LOWER(m.file_name) LIKE ? OR LOWER(COALESCE(m.caption, '')) LIKE ? OR LOWER(m.tags_json) LIKE ?)"
             )
             params.extend([like, like, like, like])
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM hub_media {where} ORDER BY upload_date DESC, message_id DESC"
+        sql = f"""
+            SELECT m.*,
+                   COALESCE(pms.watch_position_seconds, 0) AS pms_watch_position_seconds,
+                   pms.watch_duration_seconds AS pms_watch_duration_seconds,
+                   pms.last_watched_at AS pms_last_watched_at,
+                   COALESCE(pms.in_watchlist, 0) AS pms_in_watchlist,
+                   COALESCE(pms.selected_audio_idx, 0) AS pms_selected_audio_idx,
+                   pms.selected_subtitle_idx AS pms_selected_subtitle_idx
+            FROM hub_media m
+            LEFT JOIN profile_media_state pms
+                ON pms.chat_id = m.chat_id AND pms.message_id = m.message_id AND pms.profile_id = ?
+            {where}
+            ORDER BY m.upload_date DESC, m.message_id DESC
+        """
 
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
@@ -425,28 +572,67 @@ class HubStore:
         message_id: int,
         position_seconds: float,
         duration_seconds: float | None = None,
+        *,
+        profile_id: int = 1,
     ) -> bool:
         now = _utc_now_iso()
         with self._connect() as conn:
-            cur = conn.execute(
+            media_row = conn.execute(
+                "SELECT duration_seconds FROM hub_media WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if not media_row:
+                return False
+            fallback_dur = duration_seconds if duration_seconds is not None else media_row["duration_seconds"]
+            conn.execute(
                 """
-                UPDATE hub_media
-                SET watch_position_seconds = ?,
-                    watch_duration_seconds = COALESCE(?, watch_duration_seconds, duration_seconds),
-                    last_watched_at = ?
-                WHERE chat_id = ? AND message_id = ?
+                INSERT INTO profile_media_state(
+                    profile_id, chat_id, message_id,
+                    watch_position_seconds, watch_duration_seconds, last_watched_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, chat_id, message_id) DO UPDATE SET
+                    watch_position_seconds = excluded.watch_position_seconds,
+                    watch_duration_seconds = COALESCE(?, profile_media_state.watch_duration_seconds, excluded.watch_duration_seconds),
+                    last_watched_at = excluded.last_watched_at
                 """,
-                (max(0.0, position_seconds), duration_seconds, now, chat_id, message_id),
+                (
+                    profile_id,
+                    chat_id,
+                    message_id,
+                    max(0.0, position_seconds),
+                    fallback_dur,
+                    now,
+                    duration_seconds,
+                ),
             )
-            return cur.rowcount > 0
+            return True
 
-    def set_watchlist(self, chat_id: int, message_id: int, in_watchlist: bool) -> bool:
+    def set_watchlist(
+        self,
+        chat_id: int,
+        message_id: int,
+        in_watchlist: bool,
+        *,
+        profile_id: int = 1,
+    ) -> bool:
         with self._connect() as conn:
-            cur = conn.execute(
-                "UPDATE hub_media SET in_watchlist = ? WHERE chat_id = ? AND message_id = ?",
-                (1 if in_watchlist else 0, chat_id, message_id),
+            exists = conn.execute(
+                "SELECT 1 FROM hub_media WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if not exists:
+                return False
+            conn.execute(
+                """
+                INSERT INTO profile_media_state(profile_id, chat_id, message_id, in_watchlist)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(profile_id, chat_id, message_id) DO UPDATE SET
+                    in_watchlist = excluded.in_watchlist
+                """,
+                (profile_id, chat_id, message_id, 1 if in_watchlist else 0),
             )
-            return cur.rowcount > 0
+            return True
 
     def update_track_preferences(
         self,
@@ -455,29 +641,213 @@ class HubStore:
         *,
         audio_idx: int | None = None,
         subtitle_idx: int | None = None,
+        profile_id: int = 1,
     ) -> bool:
-        updates: list[str] = []
-        params: list[Any] = []
-        if audio_idx is not None:
-            updates.append("selected_audio_idx = ?")
-            params.append(audio_idx)
-        if subtitle_idx is not None:
-            updates.append("selected_subtitle_idx = ?")
-            params.append(subtitle_idx)
-        if not updates:
+        if audio_idx is None and subtitle_idx is None:
             return True
-        params.extend([chat_id, message_id])
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM hub_media WHERE chat_id = ? AND message_id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if not exists:
+                return False
+            conn.execute(
+                """
+                INSERT INTO profile_media_state(profile_id, chat_id, message_id, selected_audio_idx, selected_subtitle_idx)
+                VALUES (?, ?, ?, COALESCE(?, 0), ?)
+                ON CONFLICT(profile_id, chat_id, message_id) DO UPDATE SET
+                    selected_audio_idx = COALESCE(?, profile_media_state.selected_audio_idx),
+                    selected_subtitle_idx = CASE WHEN ? IS NOT NULL THEN ? ELSE profile_media_state.selected_subtitle_idx END
+                """,
+                (
+                    profile_id,
+                    chat_id,
+                    message_id,
+                    audio_idx,
+                    subtitle_idx,
+                    audio_idx,
+                    subtitle_idx,
+                    subtitle_idx,
+                ),
+            )
+            return True
+
+    # ---------- Profile Management ----------
+
+    @staticmethod
+    def _hydrate_profile(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "name": str(row["name"]),
+            "avatar_color": str(row["avatar_color"]),
+            "is_admin": bool(row["is_admin"]),
+            "has_pin": bool(row["pin_hash"]),
+        }
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, name, avatar_color, pin_hash, is_admin FROM hub_profiles ORDER BY is_admin DESC, id ASC"
+            ).fetchall()
+            return [self._hydrate_profile(r) for r in rows]
+
+    def get_profile(self, profile_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, name, avatar_color, pin_hash, is_admin FROM hub_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            return self._hydrate_profile(row) if row else None
+
+    def verify_profile_pin(self, profile_id: int, pin: str | None) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT pin_hash FROM hub_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not row:
+                return False
+            return _verify_pin(pin, row["pin_hash"])
+
+    def create_profile(
+        self,
+        name: str,
+        avatar_color: str = "#e50914",
+        pin: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Profile name cannot be empty.")
+        clean_color = (avatar_color or "#e50914").strip() or "#e50914"
+        pin_hash = _hash_pin(pin) if (pin and pin.strip()) else None
+        now = _utc_now_iso()
         with self._connect() as conn:
             cur = conn.execute(
-                f"UPDATE hub_media SET {', '.join(updates)} WHERE chat_id = ? AND message_id = ?",
-                params,
+                """
+                INSERT INTO hub_profiles(name, avatar_color, pin_hash, is_admin, created_at)
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                (clean_name, clean_color, pin_hash, now),
             )
-            return cur.rowcount > 0
+            pid = int(cur.lastrowid)
+            row = conn.execute(
+                "SELECT id, name, avatar_color, pin_hash, is_admin FROM hub_profiles WHERE id = ?",
+                (pid,),
+            ).fetchone()
+            assert row is not None
+            return self._hydrate_profile(row)
+
+    def update_profile(
+        self,
+        profile_id: int,
+        *,
+        name: str | None = None,
+        avatar_color: str | None = None,
+        pin: str | None = None,
+        clear_pin: bool = False,
+        except_token: str | None = None,
+    ) -> dict[str, Any] | None:
+        updates: list[str] = []
+        params: list[Any] = []
+        pin_changed = False
+
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError("Profile name cannot be empty.")
+            updates.append("name = ?")
+            params.append(clean_name)
+        if avatar_color is not None:
+            clean_color = avatar_color.strip()
+            if clean_color:
+                updates.append("avatar_color = ?")
+                params.append(clean_color)
+        if clear_pin:
+            updates.append("pin_hash = NULL")
+            pin_changed = True
+        elif pin is not None and pin.strip():
+            updates.append("pin_hash = ?")
+            params.append(_hash_pin(pin))
+            pin_changed = True
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM hub_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not existing:
+                return None
+
+            if updates:
+                params.append(profile_id)
+                conn.execute(
+                    f"UPDATE hub_profiles SET {', '.join(updates)} WHERE id = ?",
+                    params,
+                )
+
+            if pin_changed:
+                if except_token:
+                    conn.execute(
+                        "DELETE FROM profile_sessions WHERE profile_id = ? AND token != ?",
+                        (profile_id, except_token),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM profile_sessions WHERE profile_id = ?",
+                        (profile_id,),
+                    )
+
+            row = conn.execute(
+                "SELECT id, name, avatar_color, pin_hash, is_admin FROM hub_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            return self._hydrate_profile(row) if row else None
+
+    def delete_profile(self, profile_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT is_admin FROM hub_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+            if not row:
+                return False
+            if bool(row["is_admin"]):
+                raise ValueError("Cannot delete the admin profile.")
+            conn.execute("DELETE FROM profile_sessions WHERE profile_id = ?", (profile_id,))
+            conn.execute("DELETE FROM profile_media_state WHERE profile_id = ?", (profile_id,))
+            conn.execute("DELETE FROM hub_profiles WHERE id = ?", (profile_id,))
+            return True
+
+    def create_profile_session(self, profile_id: int) -> str:
+        token = secrets.token_urlsafe(32)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO profile_sessions(token, profile_id, created_at) VALUES (?, ?, ?)",
+                (token, profile_id, _utc_now_iso()),
+            )
+        return token
+
+    def get_profile_by_token(self, token: str | None) -> dict[str, Any] | None:
+        if not token:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT p.id, p.name, p.avatar_color, p.pin_hash, p.is_admin
+                FROM profile_sessions s
+                JOIN hub_profiles p ON p.id = s.profile_id
+                WHERE s.token = ?
+                """,
+                (token,),
+            ).fetchone()
+            return self._hydrate_profile(row) if row else None
 
     def clear_all(self) -> None:
         with self._connect() as conn:
             conn.executescript(
                 """
+                DELETE FROM profile_media_state;
                 DELETE FROM hub_media;
                 DELETE FROM hub_sources;
                 DELETE FROM hub_config;

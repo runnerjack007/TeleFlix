@@ -1,5 +1,11 @@
 const state = {
   auth: null,
+  profiles: [],
+  activeProfile: null,
+  profileToken: localStorage.getItem("teleflix_profile_token") || "",
+  pendingPinProfile: null,
+  pendingAfterPinAction: null,
+  newProfileColor: "#e50914",
   hubState: null,
   library: null,
   allChats: [],
@@ -59,14 +65,42 @@ function setButtonLoading(btn, loading, loadingText = "Loading…") {
   }
 }
 
+function profileHeaders() {
+  return state.profileToken ? { "X-Profile-Token": state.profileToken } : {};
+}
+
+function setActiveProfileSession(profile, token = null) {
+  state.activeProfile = profile || null;
+  if (token !== null) {
+    state.profileToken = token || "";
+    if (token) {
+      localStorage.setItem("teleflix_profile_token", token);
+    } else {
+      localStorage.removeItem("teleflix_profile_token");
+    }
+  }
+  renderProfilePill();
+  if (state.auth) renderAuthBar(state.auth);
+}
+
 async function apiFetch(url, options = {}) {
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...profileHeaders(),
+      ...(options.headers || {}),
+    },
     ...options,
   });
   const contentType = resp.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await resp.json() : null;
   if (!resp.ok) {
+    if (resp.status === 401 && data?.detail === "Profile selection required.") {
+      setActiveProfileSession(null, "");
+      if (typeof openProfilePicker === "function") {
+        openProfilePicker().catch(() => {});
+      }
+    }
     throw new Error(data?.detail || `Request failed (${resp.status})`);
   }
   return data;
@@ -207,23 +241,59 @@ function setAlert(boxId, message = "") {
   box.classList.remove("hidden");
 }
 
+function isAdminProfile() {
+  return Boolean(state.activeProfile?.is_admin);
+}
+
+function renderProfilePill() {
+  const btn = el("profileSwitchBtn");
+  const avatar = el("profilePillAvatar");
+  const nameEl = el("profilePillName");
+  const prof = state.activeProfile;
+  if (!prof) {
+    btn.classList.add("hidden");
+    return;
+  }
+  avatar.textContent = (prof.name || "U").trim().charAt(0).toUpperCase() || "U";
+  avatar.style.background = prof.avatar_color || "#e50914";
+  nameEl.textContent = prof.name;
+  btn.classList.remove("hidden");
+}
+
 function showView(viewName) {
+  el("profileSection").classList.toggle("hidden", viewName !== "profiles");
   el("authSection").classList.toggle("hidden", viewName !== "auth");
   el("setupSection").classList.toggle("hidden", viewName !== "setup");
   el("hubSection").classList.toggle("hidden", viewName !== "hub");
 
   const isHub = viewName === "hub";
+  const isAdmin = isAdminProfile();
   el("hubNavLinks").classList.toggle("hidden", !isHub);
   el("hubSearchWrap").classList.toggle("hidden", !isHub);
   el("botSearchOpenBtn").classList.toggle("hidden", !isHub);
-  el("syncBtn").classList.toggle("hidden", !isHub);
-  el("settingsBtn").classList.toggle("hidden", !isHub);
+  el("syncBtn").classList.toggle("hidden", !isHub || !isAdmin);
+  el("settingsBtn").classList.toggle("hidden", !isHub || !isAdmin);
+  el("profileSwitchBtn").classList.toggle("hidden", !isHub || !state.activeProfile);
+
+  const emptyText = el("hubEmptyText");
+  const emptyActions = el("hubEmptyActions");
+  if (emptyText && emptyActions) {
+    emptyActions.classList.toggle("hidden", !isAdmin);
+    emptyText.textContent = isAdmin
+      ? "Your selected channels didn't have videos in the recent scan, or haven't been synced yet."
+      : "No videos available yet. Ask the admin to sync channels.";
+  }
+
+  if (state.auth) renderAuthBar(state.auth);
 }
 
 function renderAuthBar(auth) {
   const userBadge = el("userBadge");
   const logoutBtn = el("logoutBtn");
-  if (auth.state === "authorized") {
+  const isAdmin = isAdminProfile();
+  const showAdminAuth = auth.state === "authorized" && isAdmin && !el("hubSection").classList.contains("hidden");
+  const showSetupLogout = auth.state === "authorized" && isAdmin && !el("setupSection").classList.contains("hidden");
+  if (showAdminAuth || showSetupLogout) {
     const name = auth.user?.username
       ? `@${auth.user.username}`
       : [auth.user?.first_name, auth.user?.last_name].filter(Boolean).join(" ") || "Connected";
@@ -255,23 +325,148 @@ function renderAuthForm(auth) {
   }
 }
 
+async function enterActiveProfile() {
+  if (state.auth?.state !== "authorized") {
+    renderAuthForm(state.auth);
+    return;
+  }
+  const hubState = await apiFetch("/api/hub/state");
+  state.hubState = hubState;
+  if (!hubState.setup_completed) {
+    if (isAdminProfile()) {
+      await openOnboardingSetup();
+    } else {
+      showView("hub");
+      renderHub({
+        setup_completed: false,
+        sources: [],
+        hero: null,
+        continue_watching: [],
+        watchlist: [],
+        recent: [],
+        rows: [],
+        items: [],
+        total: 0,
+      });
+    }
+  } else {
+    state.navMode = "home";
+    state.filterChatId = "";
+    state.searchQuery = "";
+    state.selectedHeroKey = null;
+    await loadHubLibrary();
+  }
+}
+
+async function selectProfileById(profileId, pin = null, afterAction = null) {
+  setAlert("profilePickerAlert", "");
+  const res = await apiFetch(`/api/profiles/${profileId}/select`, {
+    method: "POST",
+    body: JSON.stringify({ pin: pin || null }),
+  });
+  setActiveProfileSession(res.profile, res.profile_token);
+  el("profilePinForm").classList.add("hidden");
+  el("profilePinInput").value = "";
+  state.pendingPinProfile = null;
+  if (afterAction === "manageProfiles") {
+    await enterActiveProfile();
+    await openProfilesModal();
+    return;
+  }
+  await enterActiveProfile();
+}
+
+function showPinPromptForProfile(profile, afterAction = null) {
+  state.pendingPinProfile = profile;
+  state.pendingAfterPinAction = afterAction;
+  setAlert("profilePickerAlert", "");
+  const av = el("pinPromptAvatar");
+  av.textContent = (profile.name || "U").trim().charAt(0).toUpperCase() || "U";
+  av.style.background = profile.avatar_color || "#e50914";
+  el("pinPromptTitle").textContent = `Enter PIN for ${profile.name}`;
+  el("profilePinInput").value = "";
+  el("profilePinForm").classList.remove("hidden");
+  el("profilePinInput").focus();
+}
+
+function renderProfilePicker() {
+  const grid = el("profileCardsGrid");
+  grid.innerHTML = "";
+  for (const p of state.profiles) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "profile-card";
+    card.onclick = async () => {
+      if (p.has_pin) {
+        showPinPromptForProfile(p, null);
+        return;
+      }
+      try {
+        await selectProfileById(p.id, null, null);
+      } catch (err) {
+        setAlert("profilePickerAlert", err.message);
+      }
+    };
+
+    const tile = document.createElement("div");
+    tile.className = "profile-avatar-tile";
+    tile.style.background = p.avatar_color || "#e50914";
+    tile.textContent = (p.name || "U").trim().charAt(0).toUpperCase() || "U";
+    if (p.has_pin) {
+      const lock = document.createElement("span");
+      lock.className = "profile-lock-badge";
+      lock.textContent = "🔒";
+      tile.appendChild(lock);
+    }
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "profile-card-name";
+    nameEl.textContent = p.name;
+
+    card.append(tile, nameEl);
+    if (p.is_admin) {
+      const badge = document.createElement("span");
+      badge.className = "profile-role-badge";
+      badge.textContent = "Admin";
+      card.appendChild(badge);
+    }
+    grid.appendChild(card);
+  }
+}
+
+async function openProfilePicker() {
+  stopPlayer();
+  setAlert("profilePickerAlert", "");
+  el("profilePinForm").classList.add("hidden");
+  state.pendingPinProfile = null;
+  state.pendingAfterPinAction = null;
+  const profilesRes = await apiFetch("/api/profiles");
+  state.profiles = profilesRes.profiles || [];
+  renderProfilePicker();
+  showView("profiles");
+}
+
 async function bootstrap() {
-  const auth = await apiFetch("/api/auth/status");
+  const [auth, profilesRes] = await Promise.all([
+    apiFetch("/api/auth/status"),
+    apiFetch("/api/profiles"),
+  ]);
   state.auth = auth;
-  renderAuthBar(auth);
+  state.profiles = profilesRes.profiles || [];
+  setActiveProfileSession(profilesRes.active_profile || null, null);
+
+  if (profilesRes.selection_required) {
+    renderProfilePicker();
+    showView("profiles");
+    return;
+  }
 
   if (auth.state !== "authorized") {
     renderAuthForm(auth);
     return;
   }
 
-  const hubState = await apiFetch("/api/hub/state");
-  state.hubState = hubState;
-  if (!hubState.setup_completed) {
-    await openOnboardingSetup();
-  } else {
-    await loadHubLibrary();
-  }
+  await enterActiveProfile();
 }
 
 /* ---------- Source Picker (shared by Onboarding Setup & Settings Modal) ---------- */
@@ -1044,7 +1239,7 @@ async function saveTrackPreferences(item, prefs) {
     await fetch(`/api/hub/media/${item.chat_id}/${item.message_id}/tracks`, {
       method: "POST",
       keepalive: true,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...profileHeaders() },
       body: JSON.stringify(prefs),
     });
   } catch {
@@ -1150,7 +1345,7 @@ async function persistProgress(item, positionSeconds, durationSeconds) {
     await fetch(`/api/hub/media/${item.chat_id}/${item.message_id}/progress`, {
       method: "POST",
       keepalive: true,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...profileHeaders() },
       body: JSON.stringify({
         position_seconds: positionSeconds,
         duration_seconds: effDur,
@@ -1197,6 +1392,7 @@ el("startAuthForm").addEventListener("submit", async (e) => {
   setButtonLoading(btn, true, "Sending code…");
   try {
     const auth = await apiFetch("/api/auth/start", { method: "POST", body: JSON.stringify(payload) });
+    state.auth = auth;
     renderAuthBar(auth);
     if (auth.state === "authorized") await bootstrap();
     else renderAuthForm(auth);
@@ -1217,6 +1413,7 @@ el("verifyCodeForm").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({ code: el("otpInput").value.trim() }),
     });
+    state.auth = auth;
     el("otpInput").value = "";
     renderAuthBar(auth);
     if (auth.state === "authorized") await bootstrap();
@@ -1238,6 +1435,7 @@ el("verifyPasswordForm").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({ password: el("passwordInput").value }),
     });
+    state.auth = auth;
     el("passwordInput").value = "";
     renderAuthBar(auth);
     if (auth.state === "authorized") await bootstrap();
@@ -1260,6 +1458,7 @@ el("logoutBtn").addEventListener("click", async () => {
   try {
     stopPlayer();
     const auth = await apiFetch("/api/auth/logout", { method: "POST" });
+    state.auth = auth;
     state.library = null;
     state.hubState = null;
     renderAuthBar(auth);
@@ -1671,7 +1870,8 @@ function renderBotActionResult(res) {
         setAlert("botSearchAlert", "");
         setButtonLoading(optBtn, true, "Waiting for bot…");
         try {
-          const rawTarget = el("botModalTargetSelect").value;
+          const isAdmin = isAdminProfile();
+          const rawTarget = isAdmin ? el("botModalTargetSelect").value : "";
           const targetId = rawTarget ? Number(rawTarget) : null;
           const nextRes = await apiFetch("/api/hub/bot-click", {
             method: "POST",
@@ -1702,14 +1902,256 @@ function renderBotActionResult(res) {
   setAlert("botSearchAlert", res.callback_notice || "Bot did not reply in time. Please try again.");
 }
 
+/* ---------- Profile Management (Admin Only) ---------- */
+
+function renderProfilesManageList() {
+  const list = el("profilesManageList");
+  list.innerHTML = "";
+  for (const p of state.profiles) {
+    const row = document.createElement("div");
+    row.className = "profile-manage-row";
+
+    const info = document.createElement("div");
+    info.className = "profile-manage-info";
+    const av = document.createElement("span");
+    av.className = "profile-pill-avatar";
+    av.textContent = (p.name || "U").trim().charAt(0).toUpperCase() || "U";
+    av.style.background = p.avatar_color || "#e50914";
+
+    const textWrap = document.createElement("div");
+    const nameStrong = document.createElement("strong");
+    nameStrong.textContent = p.name;
+    const sub = document.createElement("div");
+    sub.className = "muted small";
+    sub.textContent = `${p.is_admin ? "Admin" : "Viewer (Search + Watch only)"} • ${p.has_pin ? "🔒 PIN set" : "No PIN"}`;
+    textWrap.append(nameStrong, sub);
+    info.append(av, textWrap);
+
+    const actions = document.createElement("div");
+    actions.className = "row-actions";
+
+    const pinInput = document.createElement("input");
+    pinInput.type = "password";
+    pinInput.inputMode = "numeric";
+    pinInput.maxLength = 8;
+    pinInput.placeholder = p.has_pin ? "New PIN" : "Set PIN";
+    pinInput.className = "input";
+    pinInput.style.width = "105px";
+    pinInput.style.padding = "6px 8px";
+
+    const savePinBtn = document.createElement("button");
+    savePinBtn.type = "button";
+    savePinBtn.className = "btn btn-secondary btn-sm";
+    savePinBtn.textContent = "Save PIN";
+    savePinBtn.onclick = async () => {
+      setAlert("profilesModalAlert", "");
+      const pinVal = pinInput.value.trim();
+      if (!pinVal) {
+        setAlert("profilesModalAlert", "Enter a 4–8 digit PIN first.");
+        return;
+      }
+      setButtonLoading(savePinBtn, true, "Saving…");
+      try {
+        const updated = await apiFetch(`/api/profiles/${p.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ pin: pinVal }),
+        });
+        if (state.activeProfile?.id === updated.id) {
+          setActiveProfileSession(updated, null);
+        }
+        await refreshProfilesList();
+        showToast(`PIN updated for ${updated.name}`);
+      } catch (err) {
+        setAlert("profilesModalAlert", err.message);
+      } finally {
+        setButtonLoading(savePinBtn, false);
+      }
+    };
+
+    actions.append(pinInput, savePinBtn);
+
+    if (p.has_pin) {
+      const clearPinBtn = document.createElement("button");
+      clearPinBtn.type = "button";
+      clearPinBtn.className = "btn btn-ghost btn-sm";
+      clearPinBtn.textContent = "Remove PIN";
+      clearPinBtn.onclick = async () => {
+        setAlert("profilesModalAlert", "");
+        setButtonLoading(clearPinBtn, true, "Removing…");
+        try {
+          const updated = await apiFetch(`/api/profiles/${p.id}`, {
+            method: "PUT",
+            body: JSON.stringify({ clear_pin: true }),
+          });
+          if (state.activeProfile?.id === updated.id) {
+            setActiveProfileSession(updated, null);
+          }
+          await refreshProfilesList();
+          showToast(`PIN removed from ${updated.name}`);
+        } catch (err) {
+          setAlert("profilesModalAlert", err.message);
+        } finally {
+          setButtonLoading(clearPinBtn, false);
+        }
+      };
+      actions.appendChild(clearPinBtn);
+    }
+
+    if (!p.is_admin) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost btn-sm";
+      delBtn.textContent = "Delete";
+      delBtn.onclick = async () => {
+        setAlert("profilesModalAlert", "");
+        setButtonLoading(delBtn, true, "Deleting…");
+        try {
+          await apiFetch(`/api/profiles/${p.id}`, { method: "DELETE" });
+          await refreshProfilesList();
+          showToast(`Deleted profile "${p.name}"`);
+        } catch (err) {
+          setAlert("profilesModalAlert", err.message);
+        } finally {
+          setButtonLoading(delBtn, false);
+        }
+      };
+      actions.appendChild(delBtn);
+    }
+
+    row.append(info, actions);
+    list.appendChild(row);
+  }
+}
+
+async function refreshProfilesList() {
+  const res = await apiFetch("/api/profiles");
+  state.profiles = res.profiles || [];
+  if (res.active_profile) {
+    setActiveProfileSession(res.active_profile, null);
+  }
+  renderProfilesManageList();
+  if (!el("profileSection").classList.contains("hidden")) {
+    renderProfilePicker();
+  }
+}
+
+async function openProfilesModal() {
+  setAlert("profilesModalAlert", "");
+  el("profilesModal").classList.remove("hidden");
+  await refreshProfilesList();
+}
+
+el("profileSwitchBtn").addEventListener("click", () => {
+  openProfilePicker().catch((err) => showToast(err.message));
+});
+
+el("profilePinForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!state.pendingPinProfile) return;
+  const btn = el("profilePinSubmitBtn");
+  setButtonLoading(btn, true, "Unlocking…");
+  try {
+    await selectProfileById(
+      state.pendingPinProfile.id,
+      el("profilePinInput").value.trim(),
+      state.pendingAfterPinAction
+    );
+  } catch (err) {
+    setAlert("profilePickerAlert", err.message);
+    el("profilePinInput").select();
+  } finally {
+    setButtonLoading(btn, false);
+  }
+});
+
+el("profilePinCancelBtn").addEventListener("click", () => {
+  state.pendingPinProfile = null;
+  state.pendingAfterPinAction = null;
+  el("profilePinForm").classList.add("hidden");
+  el("profilePinInput").value = "";
+  setAlert("profilePickerAlert", "");
+});
+
+el("openManageProfilesFromPickerBtn").addEventListener("click", async () => {
+  setAlert("profilePickerAlert", "");
+  if (isAdminProfile()) {
+    await openProfilesModal();
+    return;
+  }
+  const adminProfile = state.profiles.find((p) => p.is_admin);
+  if (!adminProfile) return;
+  if (adminProfile.has_pin) {
+    showPinPromptForProfile(adminProfile, "manageProfiles");
+    return;
+  }
+  try {
+    await selectProfileById(adminProfile.id, null, "manageProfiles");
+  } catch (err) {
+    setAlert("profilePickerAlert", err.message);
+  }
+});
+
+el("settingsManageProfilesBtn").addEventListener("click", async () => {
+  el("settingsModal").classList.add("hidden");
+  await openProfilesModal();
+});
+
+el("closeProfilesBtn").addEventListener("click", () => el("profilesModal").classList.add("hidden"));
+el("profilesModal").addEventListener("click", (e) => {
+  if (e.target === el("profilesModal")) el("profilesModal").classList.add("hidden");
+});
+
+el("newProfileColorPicker").addEventListener("click", (e) => {
+  const sw = e.target.closest(".color-swatch");
+  if (!sw) return;
+  for (const s of el("newProfileColorPicker").querySelectorAll(".color-swatch")) s.classList.remove("active");
+  sw.classList.add("active");
+  state.newProfileColor = sw.dataset.color || "#e50914";
+});
+
+el("createProfileForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setAlert("profilesModalAlert", "");
+  const btn = el("createProfileSubmitBtn");
+  const name = el("newProfileNameInput").value.trim();
+  const pin = el("newProfilePinInput").value.trim() || null;
+  if (!name) return;
+  setButtonLoading(btn, true, "Adding…");
+  try {
+    await apiFetch("/api/profiles", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        avatar_color: state.newProfileColor,
+        pin,
+      }),
+    });
+    el("newProfileNameInput").value = "";
+    el("newProfilePinInput").value = "";
+    await refreshProfilesList();
+    showToast(`Profile "${name}" created`);
+  } catch (err) {
+    setAlert("profilesModalAlert", err.message);
+  } finally {
+    setButtonLoading(btn, false);
+  }
+});
+
 el("botSearchOpenBtn").addEventListener("click", async () => {
   setAlert("botSearchAlert", "");
   el("botResultsArea").classList.add("hidden");
   el("botSearchModal").classList.remove("hidden");
-  try {
-    await loadBotSetupUI();
-  } catch (err) {
-    setAlert("botSearchAlert", err.message);
+  const isAdmin = isAdminProfile();
+  el("botConfigBox").classList.toggle("hidden", !isAdmin);
+  el("botModalSubtitle").textContent = isAdmin
+    ? "Search a Telegram bot and click any movie option — TeleFlix forwards it straight into your chosen channel."
+    : "Search for a movie and click any option to add it to the library.";
+  if (isAdmin) {
+    try {
+      await loadBotSetupUI();
+    } catch (err) {
+      setAlert("botSearchAlert", err.message);
+    }
   }
   el("botQueryInput").focus();
 });
@@ -1724,15 +2166,16 @@ el("botSearchForm").addEventListener("submit", async (e) => {
   setAlert("botSearchAlert", "");
   const btn = el("botSearchSubmitBtn");
   const query = el("botQueryInput").value.trim();
-  const botPeer = el("botModalPeerInput").value.trim() || null;
-  const rawTarget = el("botModalTargetSelect").value;
+  const isAdmin = isAdminProfile();
+  const botPeer = isAdmin ? (el("botModalPeerInput").value.trim() || null) : null;
+  const rawTarget = isAdmin ? el("botModalTargetSelect").value : "";
   const targetId = rawTarget ? Number(rawTarget) : null;
   if (!query) return;
 
   setButtonLoading(btn, true, "Searching bot…");
   try {
-    // Persist latest bot/target choice automatically for next time
-    if (botPeer || targetId) {
+    // Persist latest bot/target choice automatically for next time (Admin only)
+    if (isAdmin && (botPeer || targetId)) {
       const savedCfg = await apiFetch("/api/hub/bot-config", {
         method: "PUT",
         body: JSON.stringify({ bot_peer: botPeer, target_chat_id: targetId }),
@@ -1741,7 +2184,9 @@ el("botSearchForm").addEventListener("submit", async (e) => {
     }
     const res = await apiFetch("/api/hub/bot-search", {
       method: "POST",
-      body: JSON.stringify({ query, bot_peer: botPeer, target_chat_id: targetId }),
+      body: JSON.stringify(
+        isAdmin ? { query, bot_peer: botPeer, target_chat_id: targetId } : { query }
+      ),
     });
     renderBotActionResult(res);
   } catch (err) {

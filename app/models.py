@@ -313,3 +313,39 @@ class BotSearchActionResponse(BaseModel):
     saved_items: list[HubMediaItem] = Field(default_factory=list)
     target_chat_id: int | None = None
     target_chat_title: str | None = None
+
+
+class ProfileSummary(BaseModel):
+    id: int
+    name: str
+    avatar_color: str = "#e50914"
+    is_admin: bool = False
+    has_pin: bool = False
+
+
+class ProfileListResponse(BaseModel):
+    profiles: list[ProfileSummary]
+    active_profile: ProfileSummary | None = None
+    selection_required: bool = False
+
+
+class ProfileCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=32)
+    avatar_color: str = Field(default="#e50914", max_length=20)
+    pin: str | None = Field(default=None, max_length=12)
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=32)
+    avatar_color: str | None = Field(default=None, max_length=20)
+    pin: str | None = Field(default=None, max_length=12)
+    clear_pin: bool = False
+
+
+class ProfileSelectRequest(BaseModel):
+    pin: str | None = Field(default=None, max_length=12)
+
+
+class ProfileSelectResponse(BaseModel):
+    profile: ProfileSummary
+    profile_token: str

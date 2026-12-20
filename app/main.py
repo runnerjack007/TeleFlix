@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import Settings
-from app.routers import auth, chats, health, hls, hub, stream
+from app.routers import auth, chats, health, hls, hub, profiles, stream
 from app.services.bot_search import BotSearchService
 from app.services.cache import MediaMetadataCache, ThumbnailCache
 from app.services.crypto_accel import PURE_PYTHON, install_openssl_ige
@@ -121,7 +121,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "HEAD", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["*"],
         expose_headers=["Accept-Ranges", "Content-Range", "Content-Length", "Content-Disposition", "ETag"],
     )
@@ -135,6 +135,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.message})
 
     app.include_router(health.router)
+    app.include_router(profiles.router)
     app.include_router(auth.router)
     app.include_router(chats.router)
     app.include_router(hub.router)

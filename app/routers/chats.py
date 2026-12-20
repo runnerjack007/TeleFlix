@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.models import ChatListResponse, ChatType, MediaItem, MediaLibraryResponse
+from app.routers.profiles import require_admin_profile
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
 
@@ -16,6 +17,7 @@ async def list_chats(
     chat_type: str | None = Query(default=None, description="Comma-separated chat types: private,group,supergroup,channel,saved"),
 ) -> ChatListResponse:
     """List Telegram chats, groups, private channels, and Saved Messages."""
+    require_admin_profile(request)
     chat_types: set[ChatType] | None = None
     if chat_type:
         try:
@@ -41,6 +43,7 @@ async def list_chat_media(
     search: str | None = Query(default=None, max_length=120),
 ) -> MediaLibraryResponse:
     """Retrieve paginated video/document media metadata for a selected Telegram chat."""
+    require_admin_profile(request)
     settings = request.app.state.settings
     bounded_limit = min(limit, settings.max_page_size)
     library = request.app.state.media_library
@@ -55,6 +58,7 @@ async def list_chat_media(
 @router.get("/{chat_id}/messages/{message_id}", response_model=MediaItem)
 async def get_media_item(chat_id: int, message_id: int, request: Request) -> MediaItem:
     """Retrieve metadata for a single streamable Telegram video message."""
+    require_admin_profile(request)
     library = request.app.state.media_library
     record = await library.get_media_record(chat_id, message_id)
     return library._to_media_item(record.chat_id, record.chat_name, record.message, record.video)

@@ -12,7 +12,7 @@
   <link rel="manifest" href="/static/manifest.json" />
   <link rel="apple-touch-icon" sizes="192x192" href="/static/icon-192.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png" />
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <!-- Top Navigation -->
@@ -22,6 +22,10 @@
         <span class="logo-mark">T</span>
         <span class="logo-text">TELEFLIX</span>
       </div>
+      <button id="profileSwitchBtn" class="profile-pill hidden" type="button" title="Switch Profile">
+        <span id="profilePillAvatar" class="profile-pill-avatar">A</span>
+        <span id="profilePillName" class="profile-pill-name">Admin</span>
+      </button>
       <nav id="hubNavLinks" class="nav-links hidden">
         <button class="nav-link active" data-nav="home" type="button">Home</button>
         <button class="nav-link" data-nav="watchlist" type="button">My List</button>
@@ -37,11 +41,56 @@
       </div>
       <button id="botSearchOpenBtn" class="btn btn-primary btn-sm hidden" type="button" title="Search Telegram Bot & auto-add movies">🔍 Find Movie</button>
       <button id="syncBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Check for new videos">↻ Sync</button>
-      <button id="settingsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Manage channels & sources">⚙ Channels</button>
+      <button id="settingsBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Manage channels, profiles & sources">⚙ Channels</button>
       <span id="userBadge" class="user-badge hidden"></span>
       <button id="logoutBtn" class="btn btn-ghost btn-sm hidden" type="button">Sign Out</button>
     </div>
   </header>
+
+  <!-- 0. Netflix-Style Profile Picker ("Who's Watching?") -->
+  <main id="profileSection" class="center-screen hidden">
+    <div class="panel profile-picker-card">
+      <div class="eyebrow">FAMILY PROFILES</div>
+      <h1>Who&apos;s Watching?</h1>
+      <p class="muted">
+        Choose your profile for your own Continue Watching, My List, and audio/subtitle preferences.
+      </p>
+      <div id="profilePickerAlert" class="alert hidden"></div>
+      <div id="profileCardsGrid" class="profile-cards-grid"></div>
+
+      <form id="profilePinForm" class="pin-prompt-box hidden">
+        <div class="pin-prompt-header">
+          <span id="pinPromptAvatar" class="profile-pill-avatar">A</span>
+          <div>
+            <strong id="pinPromptTitle">Enter PIN</strong>
+            <div class="muted small">This profile is protected with a PIN.</div>
+          </div>
+        </div>
+        <div class="row-actions">
+          <input
+            id="profilePinInput"
+            class="input"
+            type="password"
+            inputmode="numeric"
+            pattern="[0-9]*"
+            maxlength="8"
+            placeholder="Enter 4–8 digit PIN"
+            autocomplete="off"
+            style="flex:1;"
+            required
+          />
+          <button id="profilePinSubmitBtn" class="btn btn-primary" type="submit">Unlock</button>
+          <button id="profilePinCancelBtn" class="btn btn-secondary" type="button">Cancel</button>
+        </div>
+      </form>
+
+      <div class="profile-picker-footer">
+        <button id="openManageProfilesFromPickerBtn" class="btn btn-ghost btn-sm" type="button">
+          Manage Profiles (Admin)
+        </button>
+      </div>
+    </div>
+  </main>
 
   <!-- 1. Telegram Auth View -->
   <main id="authSection" class="center-screen hidden">
@@ -172,10 +221,10 @@
 
     <div id="hubEmptyState" class="empty-hub hidden">
       <h2>No videos indexed yet</h2>
-      <p class="muted">
+      <p id="hubEmptyText" class="muted">
         Your selected channels didn't have videos in the recent scan, or haven't been synced yet.
       </p>
-      <div class="row-actions" style="justify-content:center;">
+      <div id="hubEmptyActions" class="row-actions" style="justify-content:center;">
         <button id="scanOlderBtn" class="btn btn-primary" type="button">Scan Older Messages</button>
         <button id="emptyManageChannelsBtn" class="btn btn-secondary" type="button">Manage Channels</button>
       </div>
@@ -285,6 +334,7 @@
       <div class="settings-footer">
         <div class="row-actions">
           <button id="settingsScanOlderBtn" class="btn btn-ghost btn-sm" type="button">Scan Older Messages</button>
+          <button id="settingsManageProfilesBtn" class="btn btn-secondary btn-sm" type="button">👥 Profiles &amp; PINs</button>
           <span id="settingsSelectedCount" class="muted small"></span>
         </div>
         <div class="row-actions">
@@ -292,6 +342,49 @@
           <button id="saveSettingsBtn" class="btn btn-primary" type="button">Save & Update Library</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Manage Family Profiles Modal (Admin Only) -->
+  <div id="profilesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card settings-modal">
+      <button id="closeProfilesBtn" class="modal-close" type="button" aria-label="Close">✕</button>
+      <div class="settings-header">
+        <div class="eyebrow">ADMIN PROFILE CONTROLS</div>
+        <h2>Manage Profiles &amp; PINs</h2>
+        <p class="muted small">
+          Create separate profiles for family members. Only the Admin profile can manage channels, TMDB, Telegram sign-in, and search bot settings.
+        </p>
+      </div>
+
+      <div id="profilesModalAlert" class="alert hidden"></div>
+
+      <div id="profilesManageList" class="profiles-manage-list"></div>
+
+      <form id="createProfileForm" class="tmdb-box stack">
+        <strong>Add New Viewer Profile</strong>
+        <div class="bot-config-grid">
+          <label class="field">
+            <span>Profile Name</span>
+            <input id="newProfileNameInput" class="input" type="text" maxlength="32" placeholder="e.g. Sister, Brother" required />
+          </label>
+          <label class="field">
+            <span>Optional PIN (4–8 digits)</span>
+            <input id="newProfilePinInput" class="input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="Leave blank for no PIN" autocomplete="off" />
+          </label>
+        </div>
+        <div class="row-actions" style="justify-content:space-between;">
+          <div id="newProfileColorPicker" class="color-swatches">
+            <button type="button" class="color-swatch active" data-color="#e50914" style="background:#e50914" aria-label="Red"></button>
+            <button type="button" class="color-swatch" data-color="#3b82f6" style="background:#3b82f6" aria-label="Blue"></button>
+            <button type="button" class="color-swatch" data-color="#22c55e" style="background:#22c55e" aria-label="Green"></button>
+            <button type="button" class="color-swatch" data-color="#a855f7" style="background:#a855f7" aria-label="Purple"></button>
+            <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b" aria-label="Amber"></button>
+            <button type="button" class="color-swatch" data-color="#ec4899" style="background:#ec4899" aria-label="Pink"></button>
+          </div>
+          <button id="createProfileSubmitBtn" class="btn btn-primary" type="submit">+ Add Profile</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -309,7 +402,7 @@
 
       <div id="botSearchAlert" class="alert hidden"></div>
 
-      <div class="tmdb-box">
+      <div id="botConfigBox" class="tmdb-box">
         <div class="bot-config-grid">
           <label class="field">
             <span>Bot / Group</span>
@@ -339,6 +432,6 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

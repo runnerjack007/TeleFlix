@@ -499,6 +499,7 @@ class HubSyncService:
     async def get_library(
         self,
         *,
+        profile_id: int = 1,
         chat_id: int | None = None,
         search: str | None = None,
         quality: str | None = None,
@@ -511,7 +512,7 @@ class HubSyncService:
         setup_completed = self.hub_store.is_setup_completed()
         sources = [HubSource(**s) for s in self.hub_store.list_sources()]
 
-        raw_all = self.hub_store.list_media()
+        raw_all = self.hub_store.list_media(profile_id=profile_id)
         all_items = [self._row_to_hub_item(r) for r in raw_all]
 
         # Filtered flat items for search/filter views
@@ -519,6 +520,7 @@ class HubSyncService:
             filtered_items = all_items
         else:
             raw_filtered = self.hub_store.list_media(
+                profile_id=profile_id,
                 chat_id=chat_id,
                 search=search,
                 quality=quality,
